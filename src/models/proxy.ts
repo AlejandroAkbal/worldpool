@@ -49,6 +49,7 @@ export function upsertProxy(proxies: ValidatedProxy[]): void {
        @hijack_type, @hijack_body, @asn, @country, @source, @last_checked, @created_at,
        @check_count, @alive_count, @reliability_pct, @site_pass)
     ON CONFLICT(proxy_id) DO UPDATE SET
+      protocol        = excluded.protocol,
       anonymity       = excluded.anonymity,
       latency_ms      = excluded.latency_ms,
       google_pass     = excluded.google_pass,

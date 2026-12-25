@@ -86,6 +86,19 @@ const scrapers = [
   { name: 'country-apis', fn: countryApis },
 ];
 
+const VALID_PROTOCOLS = new Set(['http', 'socks4', 'socks5']);
+
+export function isValidRawProxy(proxy: RawProxy): boolean {
+  return (
+    typeof proxy.host === 'string' &&
+    proxy.host.trim().length > 0 &&
+    Number.isInteger(proxy.port) &&
+    proxy.port >= 1 &&
+    proxy.port <= 65535 &&
+    VALID_PROTOCOLS.has(proxy.protocol)
+  );
+}
+
 export async function scrapeAll(): Promise<RawProxy[]> {
   const MAX_PER_SOURCE = config.scraper.maxPerSource;
   const allowedProtocols =
@@ -102,7 +115,7 @@ export async function scrapeAll(): Promise<RawProxy[]> {
     activeScrapers.map((s) =>
       limit(async () => {
         try {
-          let proxies = await s.fn();
+          let proxies = (await s.fn()).filter(isValidRawProxy);
           if (allowedProtocols) {
             proxies = proxies.filter((p) => allowedProtocols.has(p.protocol));
           }

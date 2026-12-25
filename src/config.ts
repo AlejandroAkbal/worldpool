@@ -56,7 +56,8 @@ export const config = {
   },
 
   // ─── Admin ────────────────────────────────────────────────────────────
-  adminToken: process.env.ADMIN_TOKEN ?? 'dev-admin-token',
+  // Fail closed when unset so unconfigured deployments never expose /refresh.
+  adminToken: (process.env.ADMIN_TOKEN ?? '').trim(),
 
   // ─── Export ───────────────────────────────────────────────────────────
   export: {

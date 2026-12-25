@@ -2,7 +2,7 @@
 // Orchestrates the full pipeline: scrape → validate → [tendril] → store → export.
 // Called by GitHub Actions (npm run pipeline) and the /refresh endpoint.
 
-import { scrapeAll } from '../scrapers/index.js';
+import { scrapeAll, isValidRawProxy } from '../scrapers/index.js';
 import { validateAll } from './validator.js';
 import {
   upsertProxy,
@@ -25,24 +25,28 @@ export function isPipelineRunning(): boolean {
   return pipelineRunning;
 }
 
-export async function runPipelineExclusive(): Promise<boolean> {
+export async function runPipelineExclusive(signal?: AbortSignal): Promise<boolean> {
   if (pipelineRunning) return false;
   pipelineRunning = true;
   try {
-    await runPipeline();
+    await runPipeline(signal);
     return true;
   } finally {
     pipelineRunning = false;
   }
 }
 
-export async function runPipeline(): Promise<void> {
+export async function runPipeline(signal?: AbortSignal): Promise<void> {
   const pipelineStart = Date.now();
   log.info('Pipeline started');
 
   // Step 1: Scrape
   log.info('Step 1/5: Scraping proxies...');
   const scraped = await scrapeAll();
+  if (signal?.aborted) {
+    log.info('Pipeline aborted after scrape');
+    return;
+  }
 
   // Always re-check previously alive proxies first so known-good nodes stay fresh.
   const allowedProtocols =
@@ -52,23 +56,26 @@ export async function runPipeline(): Promise<void> {
   try {
     for (const prev of getPreviouslyAliveProxies()) {
       const protocol = prev.protocol as ProxyProtocol;
-      if (allowedProtocols && !allowedProtocols.has(protocol)) continue;
-      const key = `${prev.host.toLowerCase().trim()}:${prev.port}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      raw.push({
+      const candidate: RawProxy = {
         host: prev.host,
         port: prev.port,
         protocol,
         country: prev.country ?? undefined,
         source: prev.source ?? 'previous',
-      });
+      };
+      if (!isValidRawProxy(candidate)) continue;
+      if (allowedProtocols && !allowedProtocols.has(protocol)) continue;
+      const key = `${prev.host.toLowerCase().trim()}:${prev.port}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      raw.push(candidate);
     }
   } catch (err) {
     log.warn('Previous-alive query failed (first run?)', { error: String(err) });
   }
   const prevAliveCount = raw.length;
   for (const p of scraped) {
+    if (!isValidRawProxy(p)) continue;
     const key = `${p.host.toLowerCase().trim()}:${p.port}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -118,15 +125,23 @@ export async function runPipeline(): Promise<void> {
     storedCount += batch.length;
   };
 
-  const validated = await validateAll(toValidate, (result) => {
-    if (!config.export.skipFiles) {
-      streamResult(result);
-    }
-    pendingUpsert.push(result);
-    if (pendingUpsert.length >= UPSERT_BATCH_SIZE) {
-      flushBatch();
-    }
-  });
+  const validated = await validateAll(
+    toValidate,
+    (result) => {
+      if (!config.export.skipFiles) {
+        streamResult(result);
+      }
+      pendingUpsert.push(result);
+      if (pendingUpsert.length >= UPSERT_BATCH_SIZE) {
+        flushBatch();
+      }
+    },
+    { signal },
+  );
+  if (signal?.aborted) {
+    log.info('Pipeline aborted during validation');
+    return;
+  }
   flushBatch();
 
   const aliveCount = validated.filter((p) => p.alive).length;

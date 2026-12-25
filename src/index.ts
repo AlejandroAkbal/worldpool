@@ -49,18 +49,18 @@ export function createApp(): Hono {
 
 const app = createApp();
 
-function startAutoRefresh(): () => void {
+function startAutoRefresh(signal: AbortSignal): () => void {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const tick = async () => {
-    if (stopped) return;
+    if (stopped || signal.aborted) return;
     try {
-      await runPipelineExclusive();
+      await runPipelineExclusive(signal);
     } catch (err) {
       log.error('Scheduled pipeline run failed', { error: String(err) });
     }
-    if (!stopped) {
+    if (!stopped && !signal.aborted) {
       timer = setTimeout(tick, config.scheduler.intervalMs);
       timer.unref();
     }
@@ -85,14 +85,18 @@ const isEntrypoint =
   resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isEntrypoint) {
+  const shutdownController = new AbortController();
   const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
     log.info('Worldpool server running', { port: info.port });
   });
 
-  const stopScheduler = config.scheduler.enabled ? startAutoRefresh() : () => {};
+  const stopScheduler = config.scheduler.enabled
+    ? startAutoRefresh(shutdownController.signal)
+    : () => {};
 
   const shutdown = (signal: string) => {
     log.info(`Received ${signal}, shutting down`);
+    shutdownController.abort(new Error(signal));
     stopScheduler();
     server.close(() => {
       closeDb();
