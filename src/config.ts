@@ -1,46 +1,69 @@
 // ─── Worldpool Configuration ──────────────────────────────────────────────────
 // All config flows through this module. Env overrides for production.
 
+function envInt(name: string, fallback: number, min = 0): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= min ? parsed : fallback;
+}
+
+const VALID_PROTOCOLS = new Set(['http', 'socks4', 'socks5']);
+const configuredProtocols = (process.env.PROTOCOLS ?? '')
+  .split(',')
+  .map((p) => p.trim().toLowerCase())
+  .filter((p) => VALID_PROTOCOLS.has(p));
+
 export const config = {
   // ─── Server ───────────────────────────────────────────────────────────
-  port: parseInt(process.env.PORT ?? '3000', 10),
+  port: envInt('PORT', 3000, 1),
 
   // ─── Database ─────────────────────────────────────────────────────────
   dbPath: process.env.DB_PATH ?? 'worldpool.db',
 
   // ─── Validator ────────────────────────────────────────────────────────
   validator: {
-    concurrency: parseInt(process.env.VALIDATOR_CONCURRENCY ?? '100', 10),
-    timeoutMs: parseInt(process.env.VALIDATOR_TIMEOUT_MS ?? '5000', 10),
+    concurrency: envInt('VALIDATOR_CONCURRENCY', 100, 1),
+    timeoutMs: envInt('VALIDATOR_TIMEOUT_MS', 5000, 500),
     maxMemoryPercent: 80,   // pause validation if memory exceeds this
     skipGooglePass: process.env.SKIP_GOOGLE_PASS === 'true',
     skipSitePass: process.env.SKIP_SITE_PASS === 'true',
+    skipGeo: process.env.SKIP_GEO === 'true',
+    livenessUrl: process.env.LIVENESS_URL ?? 'http://httpbin.org/ip',
+    maxPerRun: envInt('MAX_VALIDATE_PER_RUN', 0, 0), // 0 = no cap
+    protocols: configuredProtocols,
   },
 
   // ─── Scraper ─────────────────────────────────────────────────────────
   scraper: {
-    maxPerSource: parseInt(process.env.MAX_PER_SOURCE ?? '0', 10), // 0 = no cap
-    blacklistWindowSec: parseInt(process.env.BLACKLIST_WINDOW_SEC ?? String(3 * 60 * 60), 10), // 3 hours
+    maxPerSource: envInt('MAX_PER_SOURCE', 0, 0), // 0 = no cap
+    concurrency: envInt('SCRAPER_CONCURRENCY', 4, 1),
+    includeScannerFile: process.env.INCLUDE_SCANNER_FILE !== 'false',
+    blacklistWindowSec: envInt('BLACKLIST_WINDOW_SEC', 3 * 60 * 60, 0), // 3 hours
   },
 
   // ─── Judge Server ─────────────────────────────────────────────────────
   judge: {
-    url: process.env.JUDGE_URL ?? 'http://localhost:3001/judge',
+    url: process.env.JUDGE_URL ?? '',
     token: process.env.JUDGE_TOKEN ?? 'dev-token',
   },
 
   // ─── Scheduler ────────────────────────────────────────────────────────
   scheduler: {
-    intervalMs: parseInt(process.env.REFRESH_INTERVAL_MS ?? String(6 * 60 * 60 * 1000), 10), // 6 hours
+    enabled: process.env.AUTO_REFRESH === 'true',
+    intervalMs: envInt('REFRESH_INTERVAL_MS', 20 * 60 * 1000, 60_000), // 20 min
+    staleProxySec: envInt('STALE_PROXY_SEC', 0, 0), // 0 = disabled
   },
 
   // ─── Admin ────────────────────────────────────────────────────────────
-  adminToken: process.env.ADMIN_TOKEN ?? 'dev-admin-token',
+  // Fail closed when unset so unconfigured deployments never expose /refresh.
+  adminToken: (process.env.ADMIN_TOKEN ?? '').trim(),
 
   // ─── Export ───────────────────────────────────────────────────────────
   export: {
     proxiesDir: 'proxies',
     dataDir: 'data',
+    skipFiles: process.env.SKIP_FILE_EXPORTS === 'true',
   },
 
   // ─── Geo ──────────────────────────────────────────────────────────────

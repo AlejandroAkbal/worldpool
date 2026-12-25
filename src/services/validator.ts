@@ -11,40 +11,138 @@ import type { Agent } from 'http';
 import type { RawProxy, ValidatedProxy, AnonymityLevel, HijackType, SitePassKey } from '../types.js';
 import { config } from '../config.js';
 import { createLogger } from '../utils/logger.js';
-import { initGeo, initGeoAsn, lookupCountry, lookupAsn, prewarmFreeGeoCache } from './geolocator.js';
+import { initGeo, initGeoAsn, lookupCountry, lookupAsn } from './geolocator.js';
 
 const log = createLogger('validator');
 
 let ownIp: string | null = null;
+let ownIpPromise: Promise<string | null> | null = null;
 
 async function getOwnIp(): Promise<string | null> {
   if (ownIp) return ownIp;
-  try {
-    const res = await axios.get<string>('https://api.ipify.org', {
-      timeout: 5_000,
-      responseType: 'text',
-    });
-    ownIp = (res.data as string).trim();
-    log.info('Own IP detected', { ip: ownIp });
-  } catch {
-    log.warn('Could not detect own IP — anonymity detection degraded');
+  if (!ownIpPromise) {
+    ownIpPromise = (async () => {
+      try {
+        const res = await axios.get<string>('https://api.ipify.org', {
+          timeout: 5_000,
+          signal: AbortSignal.timeout(5_000),
+          responseType: 'text',
+        });
+        ownIp = (res.data as string).trim();
+        log.info('Own IP detected', { ip: ownIp });
+      } catch {
+        log.warn('Could not detect own IP — anonymity detection degraded');
+      } finally {
+        ownIpPromise = null;
+      }
+      return ownIp;
+    })();
   }
-  return ownIp;
+  return ownIpPromise;
+}
+
+function createLinkedAbort(timeoutMs: number, outerSignal?: AbortSignal): {
+  controller: AbortController;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs);
+  timer.unref?.();
+
+  const onOuterAbort = () => controller.abort(outerSignal?.reason);
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort(outerSignal.reason);
+    } else {
+      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+  }
+
+  return {
+    controller,
+    cleanup: () => {
+      clearTimeout(timer);
+      outerSignal?.removeEventListener('abort', onOuterAbort);
+    },
+  };
+}
+
+function destroyAgents(httpAgent: Agent, httpsAgent: Agent): void {
+  try {
+    httpAgent.destroy();
+  } catch {
+    // ignore
+  }
+  if (httpsAgent !== httpAgent) {
+    try {
+      httpsAgent.destroy();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function buildProxyUrl(proxy: RawProxy): string {
   return `${proxy.protocol}://${proxy.host}:${proxy.port}`;
 }
 
-function buildAgent(proxyUrl: string, protocol: RawProxy['protocol']): { httpAgent: Agent; httpsAgent: Agent } {
+function buildAgent(
+  proxyUrl: string,
+  protocol: RawProxy['protocol'],
+  signal: AbortSignal,
+  timeoutMs: number,
+): { httpAgent: Agent; httpsAgent: Agent } {
   if (protocol === 'socks4' || protocol === 'socks5') {
-    const agent = new SocksProxyAgent(proxyUrl) as unknown as Agent;
+    const agent = new SocksProxyAgent(proxyUrl, {
+      timeout: timeoutMs,
+      socketOptions: { signal } as Record<string, unknown>,
+    }) as unknown as Agent;
     return { httpAgent: agent, httpsAgent: agent };
   }
+  const agentOpts = { signal, timeout: timeoutMs } as Record<string, unknown>;
   return {
-    httpAgent: new HttpProxyAgent(proxyUrl) as unknown as Agent,
-    httpsAgent: new HttpsProxyAgent(proxyUrl) as unknown as Agent,
+    httpAgent: new HttpProxyAgent(proxyUrl, agentOpts) as unknown as Agent,
+    httpsAgent: new HttpsProxyAgent(proxyUrl, agentOpts) as unknown as Agent,
   };
+}
+
+async function proxyGet<T = unknown>(
+  proxyUrl: string,
+  protocol: RawProxy['protocol'],
+  url: string,
+  opts: {
+    timeoutMs?: number;
+    headers?: Record<string, string>;
+    maxRedirects?: number;
+    validateStatus?: (status: number) => boolean;
+  } = {},
+  outerSignal?: AbortSignal,
+) {
+  const timeoutMs = opts.timeoutMs ?? config.validator.timeoutMs;
+  const { controller, cleanup } = createLinkedAbort(timeoutMs, outerSignal);
+  const { httpAgent, httpsAgent } = buildAgent(proxyUrl, protocol, controller.signal, timeoutMs);
+  let succeeded = false;
+  try {
+    const res = await axios.get<T>(url, {
+      httpAgent,
+      httpsAgent,
+      timeout: timeoutMs,
+      signal: controller.signal,
+      headers: opts.headers,
+      maxRedirects: opts.maxRedirects,
+      validateStatus: opts.validateStatus,
+    });
+    succeeded = true;
+    return res;
+  } finally {
+    cleanup();
+    // Aborting on failure destroys sockets still stuck in TCP SYN-SENT before agent-base tracks them.
+    if (!succeeded && !controller.signal.aborted) {
+      controller.abort();
+    }
+    destroyAgents(httpAgent, httpsAgent);
+  }
 }
 
 function classifyAnonymity(
@@ -87,17 +185,21 @@ type HijackResult =
  * sample (first 500 chars).
  */
 async function checkHijacked(
-  httpAgent: Agent,
-  httpsAgent: Agent,
+  proxyUrl: string,
+  protocol: RawProxy['protocol'],
+  outerSignal?: AbortSignal,
 ): Promise<HijackResult> {
   try {
-    const res = await axios.get<unknown>('http://httpbin.org/get', {
-      httpAgent,
-      httpsAgent,
-      timeout: config.validator.timeoutMs,
-      validateStatus: () => true,
-      maxRedirects: 0,
-    });
+    const res = await proxyGet<unknown>(
+      proxyUrl,
+      protocol,
+      'http://httpbin.org/get',
+      {
+        validateStatus: () => true,
+        maxRedirects: 0,
+      },
+      outerSignal,
+    );
 
     const rawBody = res.data;
     const bodyStr =
@@ -149,12 +251,13 @@ async function checkHijacked(
 
     // ── SSL-strip detection (HTTPS request served over plain HTTP) ────────
     try {
-      const httpsRes = await axios.get<unknown>('https://httpbin.org/get', {
-        httpAgent,
-        httpsAgent,
-        timeout: config.validator.timeoutMs,
-        validateStatus: () => true,
-      });
+      const httpsRes = await proxyGet<unknown>(
+        proxyUrl,
+        protocol,
+        'https://httpbin.org/get',
+        { validateStatus: () => true },
+        outerSignal,
+      );
 
       if (
         httpsRes.status === 200 &&
@@ -202,22 +305,27 @@ const SITE_CHECKS: Array<{ key: SitePassKey; url: string; pass: (status: number)
 ];
 
 async function checkSitePass(
-  httpAgent: Agent,
-  httpsAgent: Agent,
+  proxyUrl: string,
+  protocol: RawProxy['protocol'],
   timeoutMs: number,
+  outerSignal?: AbortSignal,
 ): Promise<Partial<Record<SitePassKey, boolean>>> {
   const results: Partial<Record<SitePassKey, boolean>> = {};
 
   await Promise.all(
     SITE_CHECKS.map(async ({ key, url, pass }) => {
       try {
-        const res = await axios.get(url, {
-          httpAgent,
-          httpsAgent,
-          timeout: timeoutMs,
-          validateStatus: () => true,
-          maxRedirects: 3,
-        });
+        const res = await proxyGet(
+          proxyUrl,
+          protocol,
+          url,
+          {
+            timeoutMs,
+            validateStatus: () => true,
+            maxRedirects: 3,
+          },
+          outerSignal,
+        );
         results[key] = pass(res.status);
       } catch {
         results[key] = false;
@@ -229,27 +337,12 @@ async function checkSitePass(
 }
 
 // Hard per-proxy timeout — kills the entire validation if it hangs.
-// Axios timeout only covers response wait, not stuck sockets.
-const PER_PROXY_HARD_TIMEOUT_MS = 30_000; // 30 seconds max per proxy, no exceptions
+const PER_PROXY_HARD_TIMEOUT_MS = Math.min(30_000, Math.max(5_000, config.validator.timeoutMs * 4));
 
-async function withHardTimeout<T>(fn: () => Promise<T>, fallback: T, label: string): Promise<T> {
-  return new Promise<T>((resolve) => {
-    const timer = setTimeout(() => {
-      log.debug(`Hard timeout hit for ${label}`);
-      resolve(fallback);
-    }, PER_PROXY_HARD_TIMEOUT_MS);
-
-    fn().then((result) => {
-      clearTimeout(timer);
-      resolve(result);
-    }).catch(() => {
-      clearTimeout(timer);
-      resolve(fallback);
-    });
-  });
-}
-
-export async function validateProxy(proxy: RawProxy): Promise<ValidatedProxy> {
+export async function validateProxy(
+  proxy: RawProxy,
+  outerSignal?: AbortSignal,
+): Promise<ValidatedProxy> {
   const proxyId = `${proxy.host}:${proxy.port}`;
   const base: ValidatedProxy = {
     proxy_id: proxyId,
@@ -266,51 +359,88 @@ export async function validateProxy(proxy: RawProxy): Promise<ValidatedProxy> {
     last_checked: Math.floor(Date.now() / 1000),
   };
 
-  return withHardTimeout(() => validateProxyInner(proxy, base), base, proxyId);
+  if (outerSignal?.aborted) return base;
+
+  const { controller, cleanup } = createLinkedAbort(PER_PROXY_HARD_TIMEOUT_MS, outerSignal);
+  try {
+    return await validateProxyInner(proxy, base, controller.signal);
+  } catch {
+    return base;
+  } finally {
+    cleanup();
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+  }
 }
 
-async function validateProxyInner(proxy: RawProxy, base: ValidatedProxy): Promise<ValidatedProxy> {
+async function validateProxyInner(
+  proxy: RawProxy,
+  base: ValidatedProxy,
+  signal: AbortSignal,
+): Promise<ValidatedProxy> {
   const proxyUrl = buildProxyUrl(proxy);
   const proxyId = base.proxy_id;
 
   try {
-    const { httpAgent, httpsAgent } = buildAgent(proxyUrl, proxy.protocol);
-
     // ── Alive check + latency + anonymity ──────────────────────────────
     const start = Date.now();
     let judgeHeaders: Record<string, string | string[] | undefined> = {};
     let alive = false;
 
-    try {
-      const judgeRes = await axios.get<unknown>(config.judge.url, {
-        httpAgent,
-        httpsAgent,
-        timeout: config.validator.timeoutMs,
-        headers: { 'X-Judge-Token': config.judge.token },
-        validateStatus: () => true,
-      });
-      alive = judgeRes.status >= 100 && judgeRes.status < 600;
-      judgeHeaders = judgeRes.headers as Record<string, string | string[] | undefined>;
-    } catch (judgeErr) {
-      log.debug(`Judge unreachable for ${proxyId}, falling back to httpbin`, { error: String(judgeErr) });
-      // Judge unreachable — fall back to httpbin
-      try {
-        await axios.get('http://httpbin.org/ip', {
-          httpAgent,
-          httpsAgent,
-          timeout: config.validator.timeoutMs,
+    const probeLiveness = async () => {
+      const livenessRes = await proxyGet<unknown>(
+        proxyUrl,
+        proxy.protocol,
+        config.validator.livenessUrl,
+        {
           validateStatus: () => true,
-        });
+          maxRedirects: 0,
+        },
+        signal,
+      );
+      if (livenessRes.status >= 200 && livenessRes.status < 400) {
         alive = true;
-      } catch (httpbinErr) {
-        log.debug(`Both judge and httpbin failed for ${proxyId}`, { error: String(httpbinErr) });
+        judgeHeaders = livenessRes.headers as Record<string, string | string[] | undefined>;
+      }
+    };
+
+    if (config.judge.url) {
+      try {
+        const judgeRes = await proxyGet<unknown>(
+          proxyUrl,
+          proxy.protocol,
+          config.judge.url,
+          {
+            headers: { 'X-Judge-Token': config.judge.token },
+            validateStatus: () => true,
+          },
+          signal,
+        );
+        alive = judgeRes.status >= 200 && judgeRes.status < 400;
+        judgeHeaders = judgeRes.headers as Record<string, string | string[] | undefined>;
+      } catch (judgeErr) {
+        if (signal.aborted) return { ...base, alive: false };
+        log.debug(`Judge unreachable for ${proxyId}, falling back to liveness URL`, { error: String(judgeErr) });
+        try {
+          await probeLiveness();
+        } catch (livenessErr) {
+          log.debug(`Both judge and liveness check failed for ${proxyId}`, { error: String(livenessErr) });
+          alive = false;
+        }
+      }
+    } else {
+      try {
+        await probeLiveness();
+      } catch (livenessErr) {
+        log.debug(`Liveness check failed for ${proxyId}`, { error: String(livenessErr) });
         alive = false;
       }
     }
 
     const latency = Date.now() - start;
 
-    if (!alive) {
+    if (!alive || signal.aborted) {
       return { ...base, alive: false };
     }
 
@@ -318,12 +448,16 @@ async function validateProxyInner(proxy: RawProxy, base: ValidatedProxy): Promis
     const anonymity = classifyAnonymity(judgeHeaders, myIp);
 
     // ── Geo lookup ─────────────────────────────────────────────────────
-    const geoCountry = await lookupCountry(proxy.host);
-    const country = geoCountry ?? proxy.country;
-    const asn = (await lookupAsn(proxy.host)) ?? undefined;
+    let country = proxy.country;
+    let asn: string | undefined;
+    if (!config.validator.skipGeo) {
+      const geoCountry = await lookupCountry(proxy.host);
+      country = geoCountry ?? proxy.country;
+      asn = (await lookupAsn(proxy.host)) ?? undefined;
+    }
 
     // ── Hijack detection ───────────────────────────────────────────────
-    const hijackResult = await checkHijacked(httpAgent, httpsAgent);
+    const hijackResult = await checkHijacked(proxyUrl, proxy.protocol, signal);
 
     if (hijackResult.hijacked) {
       // Persisted to DB with classification — never served to API clients
@@ -342,13 +476,13 @@ async function validateProxyInner(proxy: RawProxy, base: ValidatedProxy): Promis
     let googlePass = false;
     if (!config.validator.skipGooglePass) {
       try {
-        const { httpAgent: gHttp, httpsAgent: gHttps } = buildAgent(proxyUrl, proxy.protocol);
-        const gRes = await axios.get('https://www.google.com/generate_204', {
-          httpAgent: gHttp,
-          httpsAgent: gHttps,
-          timeout: config.validator.timeoutMs,
-          validateStatus: () => true,
-        });
+        const gRes = await proxyGet(
+          proxyUrl,
+          proxy.protocol,
+          'https://www.google.com/generate_204',
+          { validateStatus: () => true },
+          signal,
+        );
         googlePass = gRes.status === 204;
       } catch (googleErr) {
         log.debug(`Google pass check failed for ${proxyId}`, { error: String(googleErr) });
@@ -359,7 +493,7 @@ async function validateProxyInner(proxy: RawProxy, base: ValidatedProxy): Promis
     // ── Site-pass checks ────────────────────────────────────────────
     const sitePass = config.validator.skipSitePass
       ? {}
-      : await checkSitePass(httpAgent, httpsAgent, config.validator.timeoutMs);
+      : await checkSitePass(proxyUrl, proxy.protocol, config.validator.timeoutMs, signal);
 
     return {
       ...base,
@@ -380,49 +514,93 @@ async function validateProxyInner(proxy: RawProxy, base: ValidatedProxy): Promis
 
 export type OnProxyResult = (result: ValidatedProxy) => void;
 
+export interface ValidateAllOptions {
+  signal?: AbortSignal;
+  globalTimeoutMs?: number;
+}
+
 export async function validateAll(
   proxies: RawProxy[],
   onResult?: OnProxyResult,
+  opts?: ValidateAllOptions,
 ): Promise<ValidatedProxy[]> {
   const limit = pLimit(config.validator.concurrency);
+  const globalTimeoutMs = opts?.globalTimeoutMs ?? 150 * 60 * 1000;
 
   log.info(`Validating ${proxies.length} proxies`, {
     concurrency: config.validator.concurrency,
     timeout_ms: config.validator.timeoutMs,
   });
 
-  // Pre-warm own IP detection and geo databases
-  await Promise.all([getOwnIp(), initGeo(config.geo.mmdbPath), initGeoAsn(config.geo.asnMmdbPath)]);
-  // When GeoLite2 is unavailable, batch-fetch all proxy IPs from the free API
-  await prewarmFreeGeoCache(proxies.map((p) => p.host));
+  // Pre-warm own IP detection and offline GeoLite2 databases (never batch-query ip-api.com for dead IPs)
+  await Promise.all([
+    getOwnIp(),
+    ...(config.validator.skipGeo
+      ? []
+      : [initGeo(config.geo.mmdbPath), initGeoAsn(config.geo.asnMmdbPath)]),
+  ]);
 
   let completed = 0;
   let aliveCount = 0;
   let hijackedCount = 0;
+  let callbackError: unknown = null;
   const results: ValidatedProxy[] = [];
+
+  const runController = new AbortController();
+  const onOuterAbort = () => runController.abort(opts?.signal?.reason);
+  if (opts?.signal) {
+    if (opts.signal.aborted) {
+      runController.abort(opts.signal.reason);
+    } else {
+      opts.signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+  }
 
   // Heartbeat every 30s — prevents Actions from killing "silent" jobs
   const heartbeat = setInterval(() => {
     log.info(`Heartbeat`, {
       completed,
       total: proxies.length,
-      pct: ((completed / proxies.length) * 100).toFixed(1) + '%',
+      pct: proxies.length > 0 ? ((completed / proxies.length) * 100).toFixed(1) + '%' : '100.0%',
       alive: aliveCount,
       hijacked: hijackedCount,
     });
   }, 30_000);
+  heartbeat.unref?.();
+
+  // Global deadline aborts remaining tasks cleanly and is always cleared in finally.
+  const deadlineTimer = setTimeout(() => {
+    log.warn(`Global validation deadline reached (${globalTimeoutMs / 60000} min) — returning ${results.length} results`, {
+      completed,
+      total: proxies.length,
+      alive: aliveCount,
+    });
+    runController.abort(new Error('Global validation deadline reached'));
+  }, globalTimeoutMs);
+  deadlineTimer.unref?.();
 
   try {
     const tasks = proxies.map((proxy) =>
       limit(async () => {
-        const result = await validateProxy(proxy);
+        if (runController.signal.aborted) return;
+        const result = await validateProxy(proxy, runController.signal);
+        if (runController.signal.aborted) return;
+
         completed++;
         if (result.alive) aliveCount++;
         if (result.hijacked) hijackedCount++;
         results.push(result);
 
-        // Stream result to caller immediately
-        if (onResult) onResult(result);
+        // Stream result to caller immediately; abort and drain remaining work on write failure.
+        if (onResult) {
+          try {
+            onResult(result);
+          } catch (err) {
+            if (callbackError === null) callbackError = err;
+            runController.abort(err);
+            return;
+          }
+        }
 
         // Log progress every 100 proxies
         if (completed % 100 === 0 || completed === proxies.length) {
@@ -434,25 +612,18 @@ export async function validateAll(
             hijacked: hijackedCount,
           });
         }
-      })
+      }),
     );
 
-    // Race all tasks against a global deadline — don't let a few hanging proxies block forever
-    const GLOBAL_TIMEOUT_MS = 150 * 60 * 1000; // 150 minutes max for entire validation
-    const deadline = new Promise<void>((resolve) => {
-      setTimeout(() => {
-        log.warn(`Global validation deadline reached (${GLOBAL_TIMEOUT_MS / 60000} min) — returning ${results.length} results`, {
-          completed,
-          total: proxies.length,
-          alive: aliveCount,
-        });
-        resolve();
-      }, GLOBAL_TIMEOUT_MS);
-    });
-
-    await Promise.race([Promise.all(tasks), deadline]);
+    await Promise.allSettled(tasks);
   } finally {
+    clearTimeout(deadlineTimer);
     clearInterval(heartbeat);
+    opts?.signal?.removeEventListener('abort', onOuterAbort);
+  }
+
+  if (callbackError !== null) {
+    throw callbackError;
   }
 
   log.info(`Validation complete`, {

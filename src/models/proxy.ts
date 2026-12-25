@@ -49,6 +49,7 @@ export function upsertProxy(proxies: ValidatedProxy[]): void {
        @hijack_type, @hijack_body, @asn, @country, @source, @last_checked, @created_at,
        @check_count, @alive_count, @reliability_pct, @site_pass)
     ON CONFLICT(proxy_id) DO UPDATE SET
+      protocol        = excluded.protocol,
       anonymity       = excluded.anonymity,
       latency_ms      = excluded.latency_ms,
       google_pass     = excluded.google_pass,
@@ -198,11 +199,11 @@ export function getStats(): PoolStatsResponse {
     .prepare(
       `SELECT
         COUNT(*) as proxy_count,
-        SUM(CASE WHEN alive = 1 THEN 1 ELSE 0 END) as alive_count,
-        SUM(CASE WHEN anonymity = 'elite' AND alive = 1 THEN 1 ELSE 0 END) as elite_count,
-        SUM(CASE WHEN google_pass = 1 AND alive = 1 THEN 1 ELSE 0 END) as google_pass_count,
+        SUM(CASE WHEN alive = 1 AND hijacked = 0 THEN 1 ELSE 0 END) as alive_count,
+        SUM(CASE WHEN anonymity = 'elite' AND alive = 1 AND hijacked = 0 THEN 1 ELSE 0 END) as elite_count,
+        SUM(CASE WHEN google_pass = 1 AND alive = 1 AND hijacked = 0 THEN 1 ELSE 0 END) as google_pass_count,
         SUM(CASE WHEN hijacked = 1 THEN 1 ELSE 0 END) as hijacked_count,
-        AVG(CASE WHEN alive = 1 AND latency_ms >= 0 THEN latency_ms ELSE NULL END) as avg_latency_ms,
+        AVG(CASE WHEN alive = 1 AND hijacked = 0 AND latency_ms >= 0 THEN latency_ms ELSE NULL END) as avg_latency_ms,
         AVG(CASE WHEN check_count > 0 THEN reliability_pct ELSE NULL END) as avg_reliability_pct,
         MAX(last_checked) as last_updated
       FROM proxy`,
@@ -222,7 +223,7 @@ export function getStats(): PoolStatsResponse {
     .prepare(
       `SELECT protocol, COUNT(*) as proxy_count
        FROM proxy
-       WHERE alive = 1
+       WHERE alive = 1 AND hijacked = 0
        GROUP BY protocol`,
     )
     .all() as Array<{ protocol: ProxyProtocol; proxy_count: number }>;
@@ -358,6 +359,21 @@ export function getRecentlyDeadProxyIds(withinSec: number): Set<string> {
     .all({ cutoff }) as Array<{ proxy_id: string }>;
 
   return new Set(rows.map(r => r.proxy_id));
+}
+
+export function markStaleProxiesDead(olderThanSec: number): number {
+  if (olderThanSec <= 0) return 0;
+  const db = getDb();
+  const cutoff = Math.floor(Date.now() / 1000) - olderThanSec;
+  const result = db
+    .prepare(
+      `UPDATE proxy
+       SET alive = 0
+       WHERE alive = 1
+         AND last_checked < @cutoff`,
+    )
+    .run({ cutoff });
+  return result.changes;
 }
 
 /**

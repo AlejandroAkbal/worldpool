@@ -1,0 +1,13 @@
+.git
+.github
+node_modules
+dist
+data
+proxies
+docs
+infra
+CHANGELOG.md
+*.db
+*.db-shm
+*.db-wal
+.env

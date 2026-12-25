@@ -1,0 +1,30 @@
+services:
+  worldpool:
+    build: .
+    restart: unless-stopped
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 1.0
+    environment:
+      - PORT=3000
+      - DB_PATH=/app/data/worldpool.db
+      - AUTO_REFRESH=true
+      - REFRESH_INTERVAL_MS=1200000
+      - STALE_PROXY_SEC=3600
+      - SKIP_FILE_EXPORTS=true
+      - SKIP_SITE_PASS=true
+      - SKIP_GEO=true
+      - INCLUDE_SCANNER_FILE=false
+      - SCANNER_ENABLED=false
+      - TENDRIL_ENABLED=false
+      - MAX_PER_SOURCE=500
+      - MAX_VALIDATE_PER_RUN=4000
+      - SCRAPER_CONCURRENCY=2
+      - VALIDATOR_CONCURRENCY=150
+      - VALIDATOR_TIMEOUT_MS=2500
+      - BLACKLIST_WINDOW_SEC=10800
+    volumes:
+      - worldpool-data:/app/data
+
+volumes:
+  worldpool-data:

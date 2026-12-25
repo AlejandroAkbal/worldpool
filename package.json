@@ -14,7 +14,8 @@
     "pipeline:validate": "tsx src/pipeline-validate.ts",
     "pipeline:merge": "tsx src/pipeline-merge.ts",
     "build": "tsc",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^1.19.12",

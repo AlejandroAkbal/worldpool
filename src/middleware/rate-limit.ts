@@ -26,7 +26,7 @@ setInterval(() => {
   for (const [key, entry] of windows) {
     if (now > entry.resetAt) windows.delete(key);
   }
-}, 5 * 60_000);
+}, 5 * 60_000).unref();
 
 export function rateLimit(config: Partial<RateLimitConfig> = {}) {
   const { windowMs, maxRequests } = { ...DEFAULT_CONFIG, ...config };

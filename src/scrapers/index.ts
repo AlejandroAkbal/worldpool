@@ -39,6 +39,7 @@ import { scrape as bulkGithub } from './bulk-github.js';
 import { scrape as acidvegas } from './acidvegas.js';
 import { scrape as scannerFile } from './scanner-file.js';
 import { scrape as countryApis } from './country-apis.js';
+import pLimit from 'p-limit';
 import type { RawProxy } from '../types.js';
 import { config } from '../config.js';
 import { createLogger } from '../utils/logger.js';
@@ -85,39 +86,59 @@ const scrapers = [
   { name: 'country-apis', fn: countryApis },
 ];
 
+const VALID_PROTOCOLS = new Set(['http', 'socks4', 'socks5']);
+
+export function isValidRawProxy(proxy: RawProxy): boolean {
+  return (
+    typeof proxy.host === 'string' &&
+    proxy.host.trim().length > 0 &&
+    Number.isInteger(proxy.port) &&
+    proxy.port >= 1 &&
+    proxy.port <= 65535 &&
+    VALID_PROTOCOLS.has(proxy.protocol)
+  );
+}
+
 export async function scrapeAll(): Promise<RawProxy[]> {
   const MAX_PER_SOURCE = config.scraper.maxPerSource;
+  const allowedProtocols =
+    config.validator.protocols.length > 0 ? new Set(config.validator.protocols) : null;
+  const activeScrapers = config.scraper.includeScannerFile
+    ? scrapers
+    : scrapers.filter((s) => s.name !== 'scanner-file');
 
-  const results = await Promise.allSettled(scrapers.map(s => s.fn()));
-  const allProxies: RawProxy[] = [];
-
-  for (let i = 0; i < results.length; i++) {
-    const result = results[i];
-    if (result.status === 'fulfilled') {
-      let proxies = result.value;
-      if (MAX_PER_SOURCE > 0 && proxies.length > MAX_PER_SOURCE) {
-        log.warn(`Source ${scrapers[i].name} returned ${proxies.length} proxies — capping at ${MAX_PER_SOURCE}`);
-        proxies = proxies.slice(0, MAX_PER_SOURCE);
-      }
-      log.info(`Source ${scrapers[i].name}: ${proxies.length} proxies`);
-      for (const proxy of proxies) {
-        allProxies.push(proxy);
-      }
-    } else {
-      log.error(`Source ${scrapers[i].name} failed`, { reason: String(result.reason) });
-    }
-  }
-
-  // Deduplicate by host:port — normalize host to lowercase, first-seen wins
+  const limit = pLimit(config.scraper.concurrency);
   const seen = new Map<string, RawProxy>();
-  for (const proxy of allProxies) {
-    const key = `${proxy.host.toLowerCase().trim()}:${proxy.port}`;
-    if (!seen.has(key)) {
-      seen.set(key, proxy);
-    }
-  }
+  let totalRaw = 0;
+
+  await Promise.all(
+    activeScrapers.map((s) =>
+      limit(async () => {
+        try {
+          let proxies = (await s.fn()).filter(isValidRawProxy);
+          if (allowedProtocols) {
+            proxies = proxies.filter((p) => allowedProtocols.has(p.protocol));
+          }
+          if (MAX_PER_SOURCE > 0 && proxies.length > MAX_PER_SOURCE) {
+            log.warn(`Source ${s.name} returned ${proxies.length} proxies — capping at ${MAX_PER_SOURCE}`);
+            proxies = proxies.slice(0, MAX_PER_SOURCE);
+          }
+          log.info(`Source ${s.name}: ${proxies.length} proxies`);
+          totalRaw += proxies.length;
+          for (const proxy of proxies) {
+            const key = `${proxy.host.toLowerCase().trim()}:${proxy.port}`;
+            if (!seen.has(key)) {
+              seen.set(key, proxy);
+            }
+          }
+        } catch (reason) {
+          log.error(`Source ${s.name} failed`, { reason: String(reason) });
+        }
+      }),
+    ),
+  );
 
   const deduped = Array.from(seen.values());
-  log.info(`Total after dedup: ${deduped.length} (from ${allProxies.length} raw)`);
+  log.info(`Total after dedup: ${deduped.length} (from ${totalRaw} raw)`);
   return deduped;
 }

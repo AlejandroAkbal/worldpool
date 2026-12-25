@@ -2,7 +2,7 @@
 // Lazy singleton. Applies WAL mode and runs migrations on first access.
 
 import Database from 'better-sqlite3';
-import { readFileSync, readdirSync } from 'fs';
+import { mkdirSync, readFileSync, readdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { config } from '../config.js';
@@ -56,6 +56,10 @@ function runMigrations(db: Database.Database): void {
 export function getDb(): Database.Database {
   if (_db) return _db;
 
+  if (config.dbPath !== ':memory:') {
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+  }
+
   _db = new Database(config.dbPath);
 
   // Apply WAL journal mode and NORMAL synchronous per config
@@ -66,4 +70,10 @@ export function getDb(): Database.Database {
 
   log.info('Database initialized', { path: config.dbPath });
   return _db;
+}
+
+export function closeDb(): void {
+  if (!_db) return;
+  _db.close();
+  _db = null;
 }
