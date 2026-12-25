@@ -41,6 +41,13 @@ proxy.get('/proxies', (c) => {
   return c.json({ proxy: proxies, proxy_count: proxies.length });
 });
 
+// Flat JSON array matching the exported data/proxies.json schema, served directly from SQLite.
+proxy.get('/data/proxies.json', (c) => {
+  const proxies = queryProxy({ alive_only: true, limit: 100_000 });
+  c.header('Cache-Control', 'no-store');
+  return c.json(proxies);
+});
+
 proxy.get('/proxies/random', (c) => {
   const q = c.req.query();
 

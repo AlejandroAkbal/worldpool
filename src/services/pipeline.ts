@@ -4,13 +4,37 @@
 
 import { scrapeAll } from '../scrapers/index.js';
 import { validateAll } from './validator.js';
-import { upsertProxy, getRecentlyDeadProxyIds } from '../models/proxy.js';
+import {
+  upsertProxy,
+  getPreviouslyAliveProxies,
+  getRecentlyDeadProxyIds,
+  markStaleProxiesDead,
+} from '../models/proxy.js';
 import { exportFiles, updateReadmeStats } from './exporter.js';
 import { initStreamExport, streamResult } from './stream-export.js';
 import { config } from '../config.js';
 import { createLogger } from '../utils/logger.js';
+import type { ProxyProtocol, RawProxy, ValidatedProxy } from '../types.js';
 
 const log = createLogger('pipeline');
+const UPSERT_BATCH_SIZE = 500;
+
+let pipelineRunning = false;
+
+export function isPipelineRunning(): boolean {
+  return pipelineRunning;
+}
+
+export async function runPipelineExclusive(): Promise<boolean> {
+  if (pipelineRunning) return false;
+  pipelineRunning = true;
+  try {
+    await runPipeline();
+    return true;
+  } finally {
+    pipelineRunning = false;
+  }
+}
 
 export async function runPipeline(): Promise<void> {
   const pipelineStart = Date.now();
@@ -18,12 +42,44 @@ export async function runPipeline(): Promise<void> {
 
   // Step 1: Scrape
   log.info('Step 1/5: Scraping proxies...');
-  const raw = await scrapeAll();
+  const scraped = await scrapeAll();
+
+  // Always re-check previously alive proxies first so known-good nodes stay fresh.
+  const allowedProtocols =
+    config.validator.protocols.length > 0 ? new Set(config.validator.protocols) : null;
+  const raw: RawProxy[] = [];
+  const seen = new Set<string>();
+  try {
+    for (const prev of getPreviouslyAliveProxies()) {
+      const protocol = prev.protocol as ProxyProtocol;
+      if (allowedProtocols && !allowedProtocols.has(protocol)) continue;
+      const key = `${prev.host.toLowerCase().trim()}:${prev.port}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      raw.push({
+        host: prev.host,
+        port: prev.port,
+        protocol,
+        country: prev.country ?? undefined,
+        source: prev.source ?? 'previous',
+      });
+    }
+  } catch (err) {
+    log.warn('Previous-alive query failed (first run?)', { error: String(err) });
+  }
+  const prevAliveCount = raw.length;
+  for (const p of scraped) {
+    const key = `${p.host.toLowerCase().trim()}:${p.port}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    raw.push(p);
+  }
+
   if (raw.length === 0) {
     log.error('All scrapers returned zero proxies — aborting pipeline');
     return;
   }
-  log.info(`Scraped ${raw.length} proxies`);
+  log.info(`Scraped ${scraped.length} proxies (${prevAliveCount} previously alive queued first)`);
 
   // Filter out proxies that were dead recently — no point re-checking
   const blacklistSec = config.scraper.blacklistWindowSec;
@@ -43,10 +99,36 @@ export async function runPipeline(): Promise<void> {
     log.warn('Blacklist query failed (first run?) — validating all', { error: String(err) });
   }
 
-  // Step 2: Validate (local) — stream results to text files as they come in
+  if (config.validator.maxPerRun > 0 && toValidate.length > config.validator.maxPerRun) {
+    log.info(`Capping validation batch at ${config.validator.maxPerRun} (from ${toValidate.length})`);
+    toValidate = toValidate.slice(0, config.validator.maxPerRun);
+  }
+
+  // Step 2: Validate (local) — flush incrementally to SQLite so progress survives crashes
   log.info('Step 2/5: Validating proxies...');
-  initStreamExport();
-  const validated = await validateAll(toValidate, streamResult);
+  if (!config.export.skipFiles) {
+    initStreamExport();
+  }
+  const pendingUpsert: ValidatedProxy[] = [];
+  let storedCount = 0;
+  const flushBatch = () => {
+    if (pendingUpsert.length === 0) return;
+    const batch = pendingUpsert.splice(0, pendingUpsert.length);
+    upsertProxy(batch);
+    storedCount += batch.length;
+  };
+
+  const validated = await validateAll(toValidate, (result) => {
+    if (!config.export.skipFiles) {
+      streamResult(result);
+    }
+    pendingUpsert.push(result);
+    if (pendingUpsert.length >= UPSERT_BATCH_SIZE) {
+      flushBatch();
+    }
+  });
+  flushBatch();
+
   const aliveCount = validated.filter((p) => p.alive).length;
   if (aliveCount === 0) {
     log.warn('Zero alive proxies after validation — possible network issue or judge server down');
@@ -68,24 +150,30 @@ export async function runPipeline(): Promise<void> {
     log.info('Step 3/5: Tendril disabled — skipping distributed validation');
   }
 
-  // Step 4: Store
-  // Main proxy table always gets local validation results.
-  // Regional table (populated in step 3) stores per-region data separately.
-  log.info('Step 4/5: Storing proxies...');
-  upsertProxy(validated);
-  log.info(`Stored ${validated.length} proxies`);
-
-  // Step 5: Export
-  log.info('Step 5/5: Exporting files...');
-  try {
-    await exportFiles();
-  } catch (err) {
-    log.error('Export failed', { error: String(err) });
+  // Step 4: Retire stale proxies that were not re-verified within staleProxySec
+  log.info(`Step 4/5: Stored ${storedCount} proxies incrementally`);
+  if (config.scheduler.staleProxySec > 0) {
+    const expired = markStaleProxiesDead(config.scheduler.staleProxySec);
+    if (expired > 0) {
+      log.info(`Marked ${expired} stale proxies inactive (older than ${config.scheduler.staleProxySec}s)`);
+    }
   }
-  try {
-    await updateReadmeStats();
-  } catch (err) {
-    log.error('README update failed', { error: String(err) });
+
+  // Step 5: Export (skipped in self-hosted API mode so repo files are not mutated)
+  if (config.export.skipFiles) {
+    log.info('Step 5/5: Skipping file exports (SKIP_FILE_EXPORTS=true)');
+  } else {
+    log.info('Step 5/5: Exporting files...');
+    try {
+      await exportFiles();
+    } catch (err) {
+      log.error('Export failed', { error: String(err) });
+    }
+    try {
+      await updateReadmeStats();
+    } catch (err) {
+      log.error('README update failed', { error: String(err) });
+    }
   }
 
   const elapsed = Date.now() - pipelineStart;
@@ -96,7 +184,6 @@ export async function runPipeline(): Promise<void> {
 // Posts proxy validation jobs to the swarm. Each peer validates from their
 // region and stores results in the regional_validation table.
 
-import type { ValidatedProxy } from '../types.js';
 import { regionalModel, type RegionalResult } from '../models/regional.js';
 
 async function runDistributedValidation(aliveProxies: ValidatedProxy[]): Promise<void> {
